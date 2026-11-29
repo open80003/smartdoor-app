@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1d4ed8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="أبوابي">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<title>أبوابي</title>
+<style>
+:root{--bg:#f2f4f7;--card:#fff;--ink:#1d2330;--mut:#6b7280;--line:#e5e7eb;--g:#16a34a;--r:#dc2626;--o:#ea580c;--k:#374151;--b:#1d4ed8}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#1a1d24;--ink:#e8eaf0;--mut:#9aa1ad;--line:#2a2f3a;--k:#4b5563}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Tahoma,Arial;background:var(--bg);color:var(--ink);padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+header{display:flex;justify-content:space-between;align-items:center;padding:16px 16px 4px;max-width:520px;margin:0 auto}
+h1{font-size:22px;margin:0}.w{max-width:520px;margin:0 auto;padding:8px 16px 24px}
+.card{background:var(--card);border-radius:16px;padding:16px;margin-bottom:14px;box-shadow:0 1px 3px #0002}
+.top{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}.name{font-size:19px;font-weight:700}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-left:6px;background:#9ca3af}.dot.on{background:var(--g)}
+.st{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:12px 0;font-size:13px;color:var(--mut)}.st b{display:block;color:var(--ink);font-size:15px}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+button{font:inherit;font-size:18px;padding:15px;border:0;border-radius:12px;color:#fff;cursor:pointer}
+button:active{transform:scale(.98)}button:disabled{opacity:.45}
+.op{background:var(--g)}.cl{background:var(--r)}.pa{background:var(--o)}.sp{background:var(--k)}
+.icon{background:none;color:var(--mut);font-size:20px;padding:4px 8px}
+.err{color:var(--r);font-size:13px;margin-top:8px;min-height:16px}
+.empty{text-align:center;color:var(--mut);padding:40px 16px;line-height:1.8}
+.foot{max-width:520px;margin:0 auto;padding:8px 16px 40px;text-align:center;color:var(--mut);font-size:13px;line-height:2}
+.foot a{color:var(--b)}
+#toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#111827;color:#fff;padding:10px 18px;border-radius:999px;font-size:15px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90%}
+#toast.show{opacity:1}
+dialog{border:0;border-radius:16px;padding:20px;max-width:340px;width:90%;background:var(--card);color:var(--ink)}
+dialog::backdrop{background:#0007}dialog input{font:inherit;font-size:17px;width:100%;padding:11px;border:1px solid var(--line);border-radius:10px;margin:10px 0;background:var(--bg);color:var(--ink)}
+.row{display:flex;gap:8px}.row button{flex:1;font-size:16px;padding:12px}.sec{background:var(--line);color:var(--ink)}
+</style>
+</head>
+<body>
+<header><h1>أبوابي</h1><button class="icon" onclick="refreshAll()" title="تحديث">⟳</button></header>
+<div class="w" id="list"></div>
+<footer class="foot">
+  <a href="https://open80003.github.io/smartdoor-guide/" target="_blank" rel="noopener">📖 دليل الاستخدام</a>
+  <div>© جميع الحقوق محفوظة — المهندس محمد بندر · <a href="https://wa.me/9647847744995" target="_blank" rel="noopener" dir="ltr">0784 774 4995</a></div>
+</footer>
+<div id="toast"></div>
+
+<dialog id="pairDlg">
+  <div style="font-weight:700;font-size:18px">ربط باب جديد</div>
+  <div id="pairDoor" style="color:var(--mut);margin-top:6px"></div>
+  <label for="phoneName" style="display:block;margin-top:12px">اسم هذا الهاتف (يظهر للمدير)</label>
+  <input id="phoneName" maxlength="20" placeholder="مثلاً: هاتف أحمد">
+  <div class="row"><button class="sec" onclick="pairDlg.close()">إلغاء</button><button class="op" onclick="confirmPair()">ربط</button></div>
+</dialog>
+
+<script src="https://unpkg.com/mqtt@4.3.7/dist/mqtt.min.js"></script>
+<script>
+'use strict';
+/* =================================================================
+   SmartDoor phone app
+   - Each door entry comes from a one-time QR made on the door's admin page.
+   - Every command is signed with HMAC-SHA256 using this phone's own key:
+       sig = HMAC(key, doorId|slot|t|command|arg)   t = strictly increasing ms timestamp
+     The door rejects unsigned, replayed or stale commands, so the broker password alone
+     cannot open a door. Removing the phone on the door's admin page revokes it.
+   ================================================================= */
+const $ = id => document.getElementById(id);
+const ST = {IDLE:'متوقف', OPENING:'يفتح…', CLOSING:'يغلق…', STOPPED:'تم الإيقاف', TESTING:'اختبار'};
+const POS = {closed:'مغلق', open:'مفتوح', between:'نصف مفتوح'};
+const HB = {off:'مطفأ', starting:'يشتغل', on:'شغال', stopping:'ينطفئ', fault:'عطل'};
+const ERR = {'bad signature':'توقيع غير صالح — أعد ربط الهاتف', 'phone not paired':'هذا الهاتف محذوف من الباب', 'replay':'أمر مكرر',
+             'clock skew':'ساعة الهاتف غير مضبوطة', 'too fast':'انتظر لحظة', 'pairing not confirmed':'الربط لم يكتمل'};
+
+let doors = load();
+const state = {};      // doorId -> last state JSON + online flag
+const conns = {};      // broker key -> mqtt client
+const pending = {};    // "doorId|t" -> {resolve, timer}
+let pairData = null;
+
+function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { toast('تعذر الحفظ على الهاتف (وضع التصفح الخاص؟)'); } }
+function load() { try { return JSON.parse(lsGet('sd_doors') || '[]'); } catch (e) { return []; } }
+function save() { lsSet('sd_doors', JSON.stringify(doors)); }
+function toast(t) { const e = $('toast'); e.textContent = t; e.classList.add('show'); clearTimeout(e._t); e._t = setTimeout(() => e.classList.remove('show'), 2500); }
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function topic(d, leaf) { return `${d.x || 'sd'}/${d.d}/${leaf}`; }
+function brokerKey(d) { return `${d.h}|${d.o}|${d.u}`; }
+
+/* ---------- crypto ---------- */
+function hexToBytes(h) { const a = new Uint8Array(h.length / 2); for (let i = 0; i < a.length; i++) a[i] = parseInt(h.substr(i * 2, 2), 16); return a; }
+async function hmacHex(keyHex, msg) {
+  const key = await crypto.subtle.importKey('raw', hexToBytes(keyHex), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(msg)));
+  return Array.from(sig, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/* ---------- MQTT ---------- */
+function connectAll() {
+  const groups = {};
+  doors.forEach(d => (groups[brokerKey(d)] ||= []).push(d));
+  Object.entries(groups).forEach(([k, list]) => {
+    if (conns[k]) { list.forEach(d => subscribe(conns[k], d)); return; }
+    const d0 = list[0];
+    const c = mqtt.connect(`wss://${d0.h}:${d0.o || 8884}/mqtt`, {
+      username: d0.u, password: d0.w, clientId: 'sdapp-' + Math.random().toString(16).slice(2, 10),
+      reconnectPeriod: 3000, connectTimeout: 10000, clean: true
+    });
+    conns[k] = c;
+    c.on('connect', () => { doors.filter(d => brokerKey(d) === k).forEach(d => subscribe(c, d)); render(); });
+    c.on('close', render);
+    c.on('message', (t, payload) => onMessage(t, payload.toString()));
+  });
+}
+function subscribe(c, d) { c.subscribe([topic(d, 'state'), topic(d, 'online'), topic(d, 'ack')]); }
+
+function onMessage(t, msg) {
+  const parts = t.split('/'); const id = parts[1], leaf = parts[2];
+  const d = doors.find(x => x.d === id); if (!d) return;
+  state[id] ||= {};
+  if (leaf === 'online') state[id].online = msg === '1';
+  else if (leaf === 'state') { try { Object.assign(state[id], JSON.parse(msg)); state[id].online ??= true; } catch (e) {} }
+  else if (leaf === 'ack') {
+    try { const a = JSON.parse(msg); if (a.p !== d.p) return;
+      const p = pending[id + '|' + a.t]; if (p) { clearTimeout(p.timer); delete pending[id + '|' + a.t]; p.resolve(a); } } catch (e) {}
+    return;
+  }
+  render();
+}
+
+async function send(d, c, a = '') {
+  const client = conns[brokerKey(d)];
+  if (!client || !client.connected) throw new Error('غير متصل بالإنترنت');
+  const t = String(Math.max(Date.now(), (d.lastT || 0) + 1));
+  d.lastT = Number(t); save();
+  const s = await hmacHex(d.k, `${d.d}|${d.p}|${t}|${c}|${a}`);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { delete pending[d.d + '|' + t]; reject(new Error('الباب لا يستجيب')); }, 8000);
+    pending[d.d + '|' + t] = {resolve, timer};
+    client.publish(topic(d, 'cmd'), JSON.stringify({p: d.p, t, c, a, s}), {qos: 1});
+  });
+}
+
+async function cmd(id, c, btn) {
+  const d = doors.find(x => x.d === id); if (!d) return;
+  if (navigator.vibrate) navigator.vibrate(20);
+  btn && (btn.disabled = true);
+  try { const r = await send(d, c); if (!r.ok) throw new Error(ERR[r.e] || r.e); }
+  catch (e) { toast(e.message); }
+  finally { btn && (btn.disabled = false); }
+}
+
+/* ---------- pairing from QR link (#pair=...) ---------- */
+function readPairHash(h = location.hash) {
+  const m = h.match(/#pair=([A-Za-z0-9_-]+)/); if (!m) return;
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}   // remove the secret from the address bar
+  try {
+    const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = decodeURIComponent(escape(atob(b64 + '==='.slice((b64.length + 3) % 4))));
+    const q = JSON.parse(json);
+    if (q.v !== 1 || !q.d || !q.k || q.p === undefined) throw 0;
+    pairData = q;
+    $('pairDoor').textContent = q.n + ' (' + q.d + ')';
+    $('phoneName').value = lsGet('sd_me') || '';
+    $('pairDlg').showModal();
+  } catch (e) { toast('رمز الربط غير صالح'); }
+}
+async function confirmPair() {
+  const name = $('phoneName').value.trim() || 'هاتف';
+  lsSet('sd_me', name);
+  $('pairDlg').close();
+  const q = pairData; pairData = null;
+  const d = {d: q.d, n: q.n, p: q.p, k: q.k, h: q.h, o: q.o || 8884, u: q.u, w: q.w, x: q.x || 'sd', lastT: 0};
+  doors = doors.filter(x => x.d !== d.d); doors.push(d); save();
+  render(); connectAll();
+  toast('جارٍ الربط…');
+  for (let i = 0; i < 20; i++) {         // wait for the broker connection
+    const c = conns[brokerKey(d)]; if (c && c.connected) break;
+    await new Promise(r => setTimeout(r, 500));
+  }
+  try { const r = await send(d, 'hello', name); toast(r.ok ? 'تم ربط الباب ✓' : (ERR[r.e] || r.e)); }
+  catch (e) { toast('فشل الربط: ' + e.message); }
+}
+
+function removeDoor(id) {
+  if (!confirm('إزالة هذا الباب من الهاتف؟')) return;
+  doors = doors.filter(x => x.d !== id); save(); render();
+}
+function refreshAll() { doors.forEach(d => send(d, 'status').catch(() => {})); }
+
+/* ---------- UI ---------- */
+function render() {
+  const el = $('list');
+  if (!doors.length) {
+    el.innerHTML = '<div class="empty">لا توجد أبواب بعد.<br>اطلب من مدير الباب رمز QR من صفحة الإعدادات ← الهواتف ← «إضافة هاتف»،<br>ثم امسحه بكاميرا هذا الهاتف.<br><a href="https://open80003.github.io/smartdoor-guide/#phone" target="_blank" rel="noopener">كيف أربط هاتفي؟</a></div>';
+    return;
+  }
+  el.innerHTML = doors.map(d => {
+    const s = state[d.d] || {};
+    const conn = conns[brokerKey(d)]; const net = conn && conn.connected;
+    const on = net && s.online;
+    const err = !net ? 'لا يوجد اتصال بالخادم' : (!s.online ? 'الباب غير متصل' : (s.err && s.errAge < 60 ? s.err : (s.small === false ? 'الباب الصغير مفتوح' : '')));
+    return `<div class="card">
+      <div class="top"><div><span class="dot ${on ? 'on' : ''}"></span><span class="name">${esc(s.name || d.n)}</span></div>
+        <button class="icon" onclick="removeDoor('${esc(d.d)}')" title="إزالة">✕</button></div>
+      <div class="st"><div>الحالة<b>${on ? (ST[s.st] || '-') : '-'}</b></div><div>الموضع<b>${on ? (POS[s.pos] || '-') : '-'}</b></div>
+        <div>البطارية<b>${on && s.batPct !== undefined ? s.batPct + '%' : '-'}</b></div></div>
+      <div class="btns">
+        <button class="op" ${on ? '' : 'disabled'} onclick="cmd('${esc(d.d)}','open',this)">فتح</button>
+        <button class="pa" ${on ? '' : 'disabled'} onclick="cmd('${esc(d.d)}','partial',this)">فتح جزئي</button>
+        <button class="cl" ${on ? '' : 'disabled'} onclick="cmd('${esc(d.d)}','close',this)">إغلاق</button>
+        <button class="sp" ${on ? '' : 'disabled'} onclick="cmd('${esc(d.d)}','stop',this)">إيقاف</button>
+      </div><div class="err">${esc(err)}</div></div>`;
+  }).join('');
+}
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+render();
+readPairHash();
+if (typeof mqtt === 'undefined') toast('تعذر تحميل مكتبة الاتصال — تحقق من الإنترنت');
+else connectAll();
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(); });
+</script>
+</body>
+</html>
